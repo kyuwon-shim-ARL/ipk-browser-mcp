@@ -8,7 +8,7 @@ import { checkOrgPolicy } from "../policy/org-policy.js";
 import { reviewAttachments, ATTACHMENT_KINDS, type AttachmentInput, type AttestationException } from "../policy/attachment-review.js";
 import { checkFieldRules, FieldRulesUnavailable, type Rulebook } from "../policy/field-rules.js";
 import { loadProfile, type Profile } from "../profile/profile.js";
-import { checkTravelRequestParams, checkAttachmentSlot, slotSelector, parseCardNo, type TravelDocSlot } from "../forms/travel-request.js";
+import { checkTravelRequestParams, checkAttachmentSlot, slotSelector, parseCardNo, transportRuleKey, type TravelDocSlot } from "../forms/travel-request.js";
 import { checkWorkingRows, type WorkingRow } from "../forms/working.js";
 import { findOwnApprovedTravelRequest, buildDomesticReportFields, readReportContentFields, reportIsEmpty, REPORT_CONTENT_FIELDS, normalizeFormCode } from "../forms/travel-report.js";
 import { fetchTravelRequestPrecedents, readDraftText, diffAgainstPractice, type PrecedentSet } from "../precedent/fetch.js";
@@ -442,6 +442,15 @@ function mergeRulebook(pub: Rulebook, pack?: Rulebook): Rulebook {
  * that exists but the serialized form came back empty IS checked, and fails closed: an
  * unreadable form is exactly the case this gate exists for.
  */
+/** Rule keys that span two DOM fields - see transportRuleKey (AppFrm-023 own vehicle). */
+async function composeRuleKeys(frame: any, serialized: Record<string, any>): Promise<void> {
+  if (typeof serialized.travel_type_code !== "string") return;
+  const carType = await frame.evaluate(
+    () => (document.querySelector('select[name="car_type"]') as HTMLSelectElement | null)?.value ?? ""
+  );
+  serialized.travel_type_code = transportRuleKey(serialized.travel_type_code, carType);
+}
+
 export async function checkFieldRulesAgainstForm(
   frame: any,
   formType: string
@@ -452,6 +461,7 @@ export async function checkFieldRulesAgainstForm(
   const book = mergeRulebook(pub, privatePack);
 
   const serialized = (await serializeFormFields(frame, Object.keys(book.fields))) ?? {};
+  await composeRuleKeys(frame, serialized);
   if (Object.keys(serialized).length === 0) {
     audit({ action: "refusal", code: "FIELD_RULES_UNAVAILABLE", ok: false });
     return {
@@ -498,6 +508,7 @@ async function checkFieldRulesRaw(frame: any, formType: string): Promise<{ block
   const book = mergeRulebook(pub, loadFieldRulesOptions(formType).privatePack);
   const knownNames = Object.keys(book.fields);
   const serialized = (await serializeFormFields(frame, knownNames)) ?? {};
+  await composeRuleKeys(frame, serialized);
   if (Object.keys(serialized).length === 0) {
     // Mirror checkFieldRulesAgainstForm's fail-closed refusal: an unreadable form is
     // exactly the case this gate exists for, so dry_run must surface it too, not report
@@ -848,6 +859,9 @@ export const ipkSubmitFormSchema = {
   budget_code_confirmed: z.boolean().optional().describe("travel_request: pass true to file against a budget_code that differs from the writer's recent approved requests (the tool refuses otherwise, since an offered code can still be an empty pot)."),
   precedent_keyword: z.string().optional().describe("travel_request: keyword to pick precedents by (e.g. 'RAPID'). Defaults to no keyword, i.e. the writer's most recent requests."),
   meals_served: z.string().optional().describe("travel_request, required with bound_code '20': 'N' if no meals are provided on the trip, otherwise the number of meals served (1-30). The form refuses to save without an answer."),
+  car_type: z.string().optional().describe("travel_request, own vehicle (travel_type_code '02') only, required there: fuel kind - 'Gasoline', 'Diesel', 'LPG' or 'Electric'. Sets the form's per-km and daily rates."),
+  own_car_pay: z.number().optional().describe("travel_request, own vehicle only: own-car amount claimed (KRW), when the person claims less than the form's rate x distance (e.g. 7057 against 1852 x 46 km = 8519). Omit to keep the form's amount. Read back after the form recalculates; refused if it does not hold (OWN_CAR_PAY_NOT_HELD)."),
+  daily_pay: z.number().optional().describe("travel_request: daily allowance paid to the traveler (KRW), when the person claims less than the form's standard rate (e.g. 25000 against 30000). Omit to keep the form's own amount. Read back after the form recalculates; a capped or rewritten value is refused (DAILY_PAY_NOT_HELD)."),
   credit_card_no: z.string().optional().describe("travel_request: institute corporate card, 16 digits (e.g. '1234-5678-9012-3456'). Only the traveler's own card, as shown on their previous approved requests."),
   end_time: z.string().optional().describe("End hour for hourly leave (e.g. '17')"),
   purpose: z.string().optional().describe("Purpose/reason. English only - Korean text is refused before the form is touched."),
@@ -871,7 +885,7 @@ export const ipkSubmitFormSchema = {
   budget_type: z.string().optional().describe("expense/travel_request budget type: 01=General, 02=R&D"),
 
   // Travel fields (domestic report, written onto the approved AppFrm-023 request)
-  title: z.string().optional().describe("standalone report (AppFrm-076) subject. Not used by the domestic/overseas report (both write onto the approved request and have no subject field)."),
+  title: z.string().optional().describe("travel_request subject (the form prepends '[Request] '; default 'Business Travel Request'), and standalone report (AppFrm-076) subject. Not used by the domestic/overseas report (both write onto the approved request and have no subject field)."),
   organization: z.string().optional().describe("Organization/institution"),
   attendees: z.string().optional().describe("Attendees"),
   schedule: z.string().optional().describe("Schedule details"),
@@ -2573,7 +2587,9 @@ async function submitTravelRequest(
           'select[name="travel_type_code"]',
           String(params.travel_type_code),
           "travel_type_code"
-        );
+        );        if (params.car_type) {
+          await selectExistingOption(frame, 'select[name="car_type"]', String(params.car_type), "car_type");
+        }
       }
     }
   }
@@ -2585,6 +2601,45 @@ async function submitTravelRequest(
     await selectRadio(frame, "food_yn", meals === "N" ? "N" : "Y");
     if (meals !== "N") {
       await selectExistingOption(frame, 'select[name="food_ex_cnt"]', meals, "food_ex_cnt");
+    }
+  }
+
+  // Daily allowance below the standard rate. Set after everything that recalculates it,
+  // run the form's own onkeyup (process_money1 caps it and updates the sums), then read back.
+  if (params.daily_pay != null) {
+    const want = String(params.daily_pay);
+    const held = await frame.evaluate((v: string) => {
+      const el = document.getElementById("daily_pay") as HTMLInputElement | null;
+      if (!el) return null;
+      el.value = v;
+      (window as any).process_money1?.(el);
+      return el.value;
+    }, want);
+    if (held !== want) {
+      return textResult({
+        error: true,
+        code: "DAILY_PAY_NOT_HELD",
+        message: `daily_pay ${want} did not hold on the form (now '${held}'); nothing was saved.`,
+      });
+    }
+  }
+
+  // Own-car amount below the form's rate x distance: same onkeyup (process_money1), read back.
+  if (params.own_car_pay != null) {
+    const want = String(params.own_car_pay);
+    const held = await frame.evaluate((v: string) => {
+      const el = document.getElementById("ocar_pay") as HTMLInputElement | null;
+      if (!el) return null;
+      el.value = v;
+      (window as any).process_money1?.(el);
+      return el.value;
+    }, want);
+    if (held !== want) {
+      return textResult({
+        error: true,
+        code: "OWN_CAR_PAY_NOT_HELD",
+        message: `own_car_pay ${want} did not hold on the form (now '${held}'); nothing was saved.`,
+      });
     }
   }
 
@@ -2611,6 +2666,7 @@ async function submitTravelRequest(
     ["province_code", params.province_code],
     ["city_code", params.city_code],
     ["travel_type_code", params.travel_type_code],
+    ["car_type", params.car_type],
     ["start_tm", params.start_tm],
     ["end_tm", params.end_tm],
   ]);

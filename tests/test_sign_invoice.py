@@ -396,3 +396,23 @@ def test_sign_pdf_batch_skip_heuristic(tmp_path):
     has_img = len(doc[0].get_images()) > 0
     doc.close()
     assert has_img  # batch loop would skip this file
+
+
+def test_sign_pdf_multipage_signs_last_page(tmp_path):
+    """An Anthropic refund runs to two pages with page 1 full: sign the last page."""
+    src = tmp_path / "refund.pdf"
+    doc = fitz.open()
+    p1 = doc.new_page()
+    y = 40
+    while y < 800:
+        p1.insert_text((40, y), "Refund line item text filling the first page")
+        y += 14
+    p2 = doc.new_page()
+    p2.insert_text((40, 60), "Payment history  Mastercard - 9594  $55.00")
+    doc.save(str(src))
+    doc.close()
+
+    out = sign_pdf(src, tmp_path / "signed.pdf")
+    signed = fitz.open(str(out))
+    assert len(signed[0].get_images()) == 0
+    assert len(signed[-1].get_images()) == 1

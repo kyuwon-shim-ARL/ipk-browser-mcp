@@ -90,7 +90,9 @@
       "Own Vehicle - Diesel"
      ],
      "form_values": {
-      "03": "Other Public Transporation"
+      "03": "Other Public Transporation",
+      "02|Gasoline": "Own Vehicle - Gasoline",
+      "02|Diesel": "Own Vehicle - Diesel"
      }
     }
    ],

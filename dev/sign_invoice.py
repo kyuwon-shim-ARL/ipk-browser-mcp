@@ -39,6 +39,18 @@ def is_invoice(pdf_path: Path) -> bool:
         return False
 
 
+def has_billing_gap(page: fitz.Page) -> bool:
+    """RunPod-style invoice: room between the billing block and the item table."""
+    billing_end_y = table_start_y = None
+    for b in page.get_text("blocks"):
+        t = str(b[4]).strip().lower()
+        if any(kw in t for kw in ("bill to", "invoice id", "invoice #", "@", "arl.")):
+            billing_end_y = max(billing_end_y or 0, b[3])
+        if t.startswith("item") and "amount" in t:
+            table_start_y = b[1]
+    return bool(billing_end_y and table_start_y and (table_start_y - billing_end_y) > 40)
+
+
 def find_sig_rect(page: fitz.Page) -> fitz.Rect:
     """
     Find the best gap for signature placement:
@@ -110,7 +122,9 @@ def sign_pdf(src: Path, dst: Path | None = None) -> Path:
         tmp = dst
     sig_bytes = load_sig_transparent()
     doc = fitz.open(str(src))
-    page = doc[0]
+    # A multi-page document (e.g. an Anthropic refund, whose page 1 is full) is signed on
+    # its last page, under the content; a RunPod-style gap on page 1 still wins.
+    page = doc[0] if doc.page_count == 1 or has_billing_gap(doc[0]) else doc[-1]
     rect = find_sig_rect(page)
     print(f"  Signature rect: {rect}")
     page.insert_image(rect, stream=sig_bytes)

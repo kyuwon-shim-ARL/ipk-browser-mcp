@@ -73,7 +73,7 @@ const ACTION_SAFETY: Record<string, string[]> = {
     "card_expense_rd: draft_only=false is refused (CARD_ER_NO_SUBMIT); allow_card_er_save needs a one-time per-transaction entry in ~/.config/ipk-browser-mcp/card-er-draft-authorizations.json, written by a person",
   ],
   card_er_fix_vat: [
-    "dry_run defaults to true; a save needs a one-time \"doc:<doc_id>\" entry in ~/.config/ipk-browser-mcp/card-er-draft-authorizations.json, written by a person; never presses [Request]",
+    "dry_run defaults to true; a save needs a one-time \"doc:<doc_id>\" entry in ~/.config/ipk-browser-mcp/card-er-draft-authorizations.json, written by a person; never presses [Request], [Revision Complete] or [Reject]; a returned doc is saved only through its own [ Save ] (mode1 '')",
   ],
   revise_attachments: ["dry_run defaults to true; a write needs dry_run=false AND confirm_submit=true; never repossesses"],
   profile_init: ["read-only on the groupware; writes ~/.config/ipk-browser-mcp/profile.json"],

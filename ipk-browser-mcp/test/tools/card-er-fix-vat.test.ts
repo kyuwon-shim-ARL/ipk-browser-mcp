@@ -16,7 +16,8 @@ vi.mock("../../src/security/attachment-path.js", async (orig) => ({
 }));
 vi.mock("../../src/internal/primitives/attachment.js", () => ({ attachFiles: attachFilesSpy }));
 
-import { handleIpkCardErFixVat, runEditSaveFlow } from "../../src/tools/ipk-card-er-fix-vat.js";
+import { handleIpkCardErFixVat, runEditSaveFlow, detectReturnedOnDocumentView, ipkCardErFixVatSchema, readEditRowState, readEditPageControls, readSaveHandlerSource, runReturnedSaveFlow } from "../../src/tools/ipk-card-er-fix-vat.js";
+import { z } from "zod";
 import { EVIDENCE_DIR } from "../../src/security/attachment-path.js";
 
 const DOC = "302242";
@@ -29,7 +30,17 @@ const DRAFTS_HEAD = "\tApproval > Drafts\n[ Edit Approval Line ] [ Edit ] [ Docu
 const view = (row: string, head = DRAFTS_HEAD, files: string[] = FILE_NAMES) =>
   `${head}\nR&D Expense Request (ER)\nNo\tDate of\n1\t2026-10-19\t[410318]\n${row}\nTotal\t\n272,133 KRW\n\n${fileList(files)}\nOpinion of approval\t`;
 const EDIT_HREF = `./document_write.php?start_page=&type=drafts&approve_type=AppFrm-021&doc_id=${DOC}&proxy_id=`;
-const LIST_WITH_DOC = `<a href="document_view.php?doc_id=${DOC}&approve_type=AppFrm-021&type=drafts">x</a>`;
+const EDIT_CONTROLS = {
+  controls: [
+    { tag: "a", label: "[ Save ]", onclick: "fn_Edit_Check('update', '');", href: "javascript:;" },
+    { tag: "a", label: "[ Document List ]", onclick: "", href: "./document_list.php" },
+    { tag: "input", label: "[410318] IT Software (IT Subscription)", onclick: "Sel_account('1')", href: "" },
+    { tag: "input", label: "-", onclick: "Check_Cost_tracking(2,event)", href: "" },
+    { tag: "a", label: "[Delete]", onclick: "", href: "javascript:del_file('1')" },
+  ],
+  form1: { action: "document_write_ok.php", method: "post", target: "", mode1: "", mode: "" },
+};
+const LIST_WITH_DOC =`<a href="document_view.php?doc_id=${DOC}&approve_type=AppFrm-021&type=drafts">x</a>`;
 
 const okRun = () => ({
   alerts: [], confirms: [], confirmButtons: ["Next", "Cancel"], pressed: "Next", opens: ["budget_frame"],
@@ -50,6 +61,7 @@ interface Opts {
    *  recheck, right before submit_form()) - simulates the opener changing between the fix
    *  and the click. */
   preSubmitStateOverride?: Record<string, unknown>;
+  editHref?: string;
 }
 
 function harness(o: Opts = {}) {
@@ -83,7 +95,9 @@ function harness(o: Opts = {}) {
       evaluated.push(name);
       switch (name) {
         case "readBodyText": return saved ? (o.viewAfter ?? view(ROW_AFTER)) : (o.viewBefore ?? view(ROW_BEFORE));
-        case "readEditHref": return [EDIT_HREF];
+        case "readEditHref": return [o.editHref ?? EDIT_HREF];
+        case "readSaveHandlerSource": return { fn_Edit_Check: "function fn_Edit_Check(a, b) { /* src */ }", Check_Form_Request: "function Check_Form_Request(m) {}" };
+        case "readEditPageControls": return EDIT_CONTROLS;
         case "readEditRowState": {
           readEditRowStateCalls++;
           const over = readEditRowStateCalls > 1 ? (o.preSubmitStateOverride ?? {}) : {};
@@ -102,6 +116,7 @@ function harness(o: Opts = {}) {
         case "readCardErMode1": return o.mode1AtPopup ?? ["drafts"];
         case "installCardErStubs": return undefined;
         case "runEditSaveFlow": return o.run ?? okRun();
+        case "runReturnedSaveFlow": return o.run ?? okRun();
         default: return "[Card] Claude AI subscription_max";
       }
     }),
@@ -486,8 +501,305 @@ describe("runEditSaveFlow (fake page globals)", () => {
     expect(calls).toEqual([["update", "drafts"]]);
     expect(out.pageError).toBeNull();
   });
+  it("runReturnedSaveFlow calls exactly what the returned doc's [ Save ] calls: fn_Edit_Check('update','')", () => {
+    const calls: unknown[][] = [];
+    (globalThis as any).window = {
+      __ipkCardEr: { alerts: [], pageError: null },
+      fn_Edit_Check: (...a: unknown[]) => calls.push(a),
+    };
+    const out = runReturnedSaveFlow();
+    expect(calls).toEqual([["update", ""]]);
+    expect(out.pageError).toBeNull();
+  });
+  it("structural: the handler and runners never reference doc_revision_pop, del_file / del_trans_file, or a Reject call", () => {
+    const full = fs.readFileSync(path.join(__dirname, "..", "..", "src", "tools", "ipk-card-er-fix-vat.ts"), "utf8");
+    const code = full.slice(full.indexOf("export function runEditSaveFlow("));
+    expect(code).not.toMatch(/doc_revision_pop/);
+    expect(code).not.toMatch(/del_file\s*\(/);
+    expect(code).not.toMatch(/del_trans_file/);
+    // identifier calls (no space before the paren) - prose like "returned for revision (" is fine
+    expect(code).not.toMatch(/reject\w*\(/i);
+    expect(code).not.toMatch(/revision\w*\(/i);
+    expect(code).toContain("export function runReturnedSaveFlow(");
+  });
   it("a page without fn_Edit_Check is reported, not thrown", () => {
     (globalThis as any).window = { __ipkCardEr: { alerts: [], pageError: null } };
     expect(runEditSaveFlow().pageError).toMatch(/fn_Edit_Check is not defined/);
+  });
+});
+
+describe("page-context functions are self-contained (Playwright serializes them by source)", () => {
+  afterEach(() => {
+    delete (globalThis as any).document;
+    delete (globalThis as any).window;
+  });
+  it("readEditRowState runs from its source text alone (no module-level helpers)", () => {
+    const input = (value: string) => ({ value, getAttribute: () => value });
+    const byName: Record<string, unknown[]> = {
+      "item_name[]": [input(""), input("claude ai_team")],
+      "item_amount[]": [input(""), input("76288")],
+      "item_amount_vat[]": [input(""), input("0")],
+      "item_amount_ral1[]": [input(""), input("76288")],
+      er_row_cnt: [{ value: "1" }],
+    };
+    (globalThis as any).window = {};
+    (globalThis as any).document = {
+      getElementsByName: (n: string) => byName[n] ?? [],
+      getElementById: (id: string) => (id === "del_no" || id === "mode" ? { value: "" } : null),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const fn = new Function(`return (${readEditRowState.toString()})();`);
+    const s = fn();
+    expect(s.total_attr).toBe("76288");
+    expect(s.del_no_found).toBe(true);
+    expect(s.mode_found).toBe(true);
+  });
+});
+
+describe("readEditPageControls / readSaveHandlerSource read text only", () => {
+  afterEach(() => {
+    delete (globalThis as any).document;
+    delete (globalThis as any).window;
+  });
+  it("lists clickable controls with label and onclick/href, and form1's action/mode fields, without calling anything; handler source is not truncated", () => {
+    const clicked: string[] = [];
+    const el = (tag: string, attrs: Record<string, string>, text = "") => ({
+      tagName: tag.toUpperCase(),
+      textContent: text,
+      getAttribute: (n: string) => attrs[n] ?? null,
+      click: () => clicked.push(text),
+    });
+    const els = [
+      el("a", { href: "javascript:;", onclick: "fn_Edit_Check('update', '');" }, " [ Save ] "),
+      el("input", { type: "button", value: "Request", onclick: "fn_Edit_Check('update','request')" }),
+      el("a", { href: "./document_list.php" }, "[ Document List ]"),
+      el("a", { href: "#" }, ""),
+    ];
+    const longSrc = "x".repeat(9000);
+    (globalThis as any).window = { fn_Edit_Check: () => clicked.push("fn"), Check_Form_Request: Object.assign(() => clicked.push("cfr"), { toString: () => longSrc }) };
+    (globalThis as any).document = {
+      querySelectorAll: () => els,
+      getElementsByName: (n: string) => (n === "mode1" ? [{ value: "" }] : n === "mode" ? [{ value: "" }] : []),
+      forms: { namedItem: (n: string) => (n === "form1" ? { getAttribute: (a: string) => ({ action: "document_write_ok.php", method: "post", target: "" } as any)[a] ?? null } : null) },
+    };
+    const out = new Function(`return (${readEditPageControls.toString()})();`)();
+    expect(out.controls).toEqual([
+      { tag: "a", label: "[ Save ]", onclick: "fn_Edit_Check('update', '');", href: "javascript:;" },
+      { tag: "input", label: "Request", onclick: "fn_Edit_Check('update','request')", href: "" },
+      { tag: "a", label: "[ Document List ]", onclick: "", href: "./document_list.php" },
+    ]);
+    expect(out.form1).toEqual({ action: "document_write_ok.php", method: "post", target: "", mode1: "", mode: "" });
+    const src = new Function(`return (${readSaveHandlerSource.toString()})();`)();
+    expect(src.Check_Form_Request.length).toBe(9000);
+    expect(clicked).toEqual([]);
+  });
+});
+
+describe("ipk_card_er_fix_vat: returned for revision, and total", () => {
+  const RETURNED_HEAD = "\tApproval >\n[ Revision Complete ] [ Reject ] [ Edit Approval Line ] [ Edit ] [ Document List] [ Print ]";
+  const RETURNED_OPINION = "Opinion of approval\t======================== History of Return to Requester ==========================\nSuhyun Park (Budget Planning & Finance - Team Member) 2026-12-01 08:33:59\n";
+  const ROW_TEAM = "IT Software (IT Subscription)\tclaude ai_team\t1\t76,288\t0\t76,288\tN/N\t26005296-01\tANTHROPIC* CLAUDE TEAM\t-";
+  const RET_FILES = ["261106_Claude_CC_sales_slip_76288.pdf", "261106_Claude-invoice_3ZYTSDDE-0001_signed.pdf"];
+  const returnedView = (row = ROW_TEAM) => view(row, RETURNED_HEAD, RET_FILES).replace("Opinion of approval\t", RETURNED_OPINION);
+  const RET_EDIT_HREF = `./document_write.php?start_page=&type=&approve_type=AppFrm-021&doc_id=${DOC}&proxy_id=`;
+  const ROW_TEAM_AFTER = "IT Software (IT Subscription)\tclaude ai_team\t1\t69,353\t0\t69,353\tN/N\t26005296-01\tANTHROPIC* CLAUDE TEAM\t-";
+  const returned = (o: Opts = {}) => harness({
+    listBefore: "<table></table>",
+    listAfter: "<table></table>",
+    viewBefore: returnedView(),
+    viewAfter: returnedView(ROW_TEAM_AFTER),
+    editHref: RET_EDIT_HREF,
+    mode1AtPopup: [""],
+    ...o,
+    state: { item_name: "claude ai_team", total_attr: "76288", total_value: "76288", vat: "0", excl: "76288", attachments: RET_FILES, mode1: [""], ...(o.state ?? {}) },
+  });
+  const prevHome = process.env.IPK_HOME_DIR;
+  let home: string;
+  const authFile = () => path.join(home, ".config", "ipk-browser-mcp", "card-er-draft-authorizations.json");
+  const writeAuth = () => {
+    fs.mkdirSync(path.dirname(authFile()), { recursive: true });
+    fs.writeFileSync(authFile(), JSON.stringify({ [`doc:${DOC}`]: { doc_id: DOC, authorized_at: "2026-12-09T10:00:00+09:00", note: "t" } }));
+  };
+  beforeEach(() => {
+    attachFilesSpy.mockReset();
+    attachFilesSpy.mockImplementation(async (_f: unknown, paths: string[]) => ({ attached: paths.length, skipped: [] }));
+    home = fs.mkdtempSync(path.join(os.tmpdir(), "ipk-fix-vat-ret-"));
+    process.env.IPK_HOME_DIR = home;
+  });
+  afterEach(() => {
+    if (prevHome === undefined) delete process.env.IPK_HOME_DIR;
+    else process.env.IPK_HOME_DIR = prevHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  });
+  const call = (h: ReturnType<typeof harness>, p: Record<string, unknown> = {}) =>
+    handleIpkCardErFixVat(h.session, h.config, { doc_id: DOC, ...p }).then(parse);
+
+  it("detectReturnedOnDocumentView finds [Revision Complete] and the return history; none on a draft", () => {
+    expect(detectReturnedOnDocumentView(returnedView())).toEqual(["Revision Complete", "History of Return to Requester"]);
+    expect(detectReturnedOnDocumentView(view(ROW_BEFORE))).toEqual([]);
+  });
+
+  it("schema: total must be a positive whole number", () => {
+    const total = z.object(ipkCardErFixVatSchema).shape.total;
+    expect(total.safeParse(69353).success).toBe(true);
+    expect(total.safeParse(undefined).success).toBe(true);
+    for (const bad of [0, -5, 693.5, "69353"]) expect(total.safeParse(bad).success).toBe(false);
+  });
+
+  it("handler refuses a total that is not a positive integer - before opening anything", async () => {
+    for (const bad of [0, -1, 1.5, "69353"]) {
+      const h = returned();
+      const out = await call(h, { total: bad });
+      expect(out.code).toBe("TOTAL_INVALID");
+      expect(h.frame.goto).not.toHaveBeenCalled();
+    }
+  });
+
+  it("refuses a total higher than the doc's current total (a refund only lowers it)", async () => {
+    const h = returned();
+    const out = await call(h, { total: 80000 });
+    expect(out.code).toBe("TOTAL_EXCEEDS_CURRENT");
+    expect(h.evaluated).not.toContain("readEditRowState");
+  });
+
+  it("refuses total with fix_vat:false", async () => {
+    const h = returned();
+    expect((await call(h, { total: 69353, fix_vat: false })).code).toBe("TOTAL_NEEDS_FIX_VAT");
+  });
+
+  it("refuses a doc that is neither in drafts nor returned", async () => {
+    const h = harness({ listBefore: "<table></table>" });
+    expect((await call(h)).code).toBe("NOT_IN_DRAFTS");
+  });
+
+  it("dry_run on a returned doc: reports state returned, before/after amounts, the Edit URL and the save handler source", async () => {
+    const h = returned();
+    const out = await call(h, { total: 69353 });
+    expect(out.error).toBe(false);
+    expect(out.data.dry_run).toBe(true);
+    expect(out.data.doc_state).toBe("returned");
+    expect(out.data.returned_markers).toEqual(["Revision Complete", "History of Return to Requester"]);
+    expect(out.data.before).toEqual({ item_name: "claude ai_team", qty: 1, excl: 76288, vat: 0, total: 76288 });
+    expect(out.data.would_set).toEqual({ excl: 69353, vat: 0, total: 69353 });
+    expect(out.data.edit_url).toContain(`doc_id=${DOC}`);
+    expect(out.data.save_handler_source.fn_Edit_Check).toMatch(/fn_Edit_Check/);
+    // only save/submit/delete/Check_Form/fn_Edit/revision controls - per-row inputs dropped
+    expect(out.data.edit_page_controls).toEqual({
+      controls: [EDIT_CONTROLS.controls[0], EDIT_CONTROLS.controls[4]],
+      form1: EDIT_CONTROLS.form1,
+    });
+    // read before the page is filled
+    const order = h.evaluated.filter((n) => ["readEditPageControls", "applyOverseasVatZero"].includes(n));
+    expect(order).toEqual(["readEditPageControls", "applyOverseasVatZero"]);
+    expect(out.data.message).toMatch(/Revision Complete/);
+    const fill = h.frame.evaluate.mock.calls.find((c: any[]) => c[0].name === "applyOverseasVatZero");
+    expect(fill[1]).toBe("69353");
+    expect(h.evaluated).not.toContain("runEditSaveFlow");
+  });
+
+  it("a doc showing only the return history (no [ Revision Complete ]) is not treated as returned", async () => {
+    const h = returned({ viewBefore: returnedView().replace(/\[ Revision Complete \] /, "") });
+    expect((await call(h, { total: 69353 })).code).toBe("NOT_IN_DRAFTS");
+  });
+
+  describe("returned save (fn_Edit_Check('update','') - what [ Save ] calls)", () => {
+    const SLIP = path.join(EVIDENCE_DIR, "2612", "claude", "261203_Claude_CC_cancel_slip_-6935.pdf");
+    const REFUND = path.join(EVIDENCE_DIR, "2612", "claude", "261203_Claude-refund_3868-9004_3ZYTSDDE-0001_signed.pdf");
+    const adds = [{ path: SLIP }, { path: REFUND, replaces: RET_FILES[1] }];
+    const ADDED = [...RET_FILES, path.basename(SLIP), path.basename(REFUND)];
+    const afterOk = returnedView(ROW_TEAM_AFTER).replace(fileList(RET_FILES), fileList(ADDED));
+    const save = (h: ReturnType<typeof harness>, p: Record<string, unknown> = {}) =>
+      call(h, { total: 69353, dry_run: false, add_attachments: adds, ...p });
+
+    it("without an authorization: refused, nothing filled or clicked", async () => {
+      const h = returned({ viewAfter: afterOk });
+      expect((await save(h)).code).toBe("CARD_ER_EDIT_REFUSED");
+      expect(h.evaluated).not.toContain("applyOverseasVatZero");
+      expect(h.evaluated).not.toContain("runReturnedSaveFlow");
+      expect(attachFilesSpy).not.toHaveBeenCalled();
+    });
+
+    it("with an authorization: consumes it, fills, attaches, keeps mode1 '' and runs the returned runner -> RETURNED_UPDATED", async () => {
+      writeAuth();
+      const h = returned({ viewAfter: afterOk });
+      const out = await save(h);
+      expect(out.error).toBe(false);
+      expect(out.data.outcome).toBe("RETURNED_UPDATED");
+      expect(out.data.doc_state).toBe("returned");
+      expect(out.data.after).toEqual({ item_name: "claude ai_team", qty: 1, excl: 69353, vat: 0, total: 69353 });
+      expect(out.data.attachments_after).toEqual(ADDED);
+      expect(out.data.left_for_person_to_delete).toEqual([RET_FILES[1]]);
+      expect(out.data.message).toMatch(/Revision Complete/);
+      expect(JSON.parse(fs.readFileSync(authFile(), "utf8"))).toEqual({});
+      expect(h.mode1Args).toEqual([""]);
+      expect(attachFilesSpy).toHaveBeenCalledTimes(1);
+      const order = h.evaluated.filter((n) => ["applyOverseasVatZero", "setCardErDraftMode1", "runReturnedSaveFlow", "readCardErMode1"].includes(n));
+      expect(order).toEqual(["applyOverseasVatZero", "setCardErDraftMode1", "runReturnedSaveFlow", "readCardErMode1"]);
+      expect(h.evaluated).not.toContain("runEditSaveFlow");
+      expect(h.pop.evaluate).toHaveBeenCalledWith("submit_form()");
+    });
+
+    it("mode1 not '' on the Edit page at load: EDIT_PAGE_UNEXPECTED, authorization kept", async () => {
+      writeAuth();
+      const before = fs.readFileSync(authFile(), "utf8");
+      const h = returned({ state: { mode1: ["drafts"] } });
+      const out = await save(h);
+      expect(out.code).toBe("EDIT_PAGE_UNEXPECTED");
+      expect(fs.readFileSync(authFile(), "utf8")).toBe(before);
+      expect(h.evaluated).not.toContain("runReturnedSaveFlow");
+    });
+
+    it("mode1 changed before submit_form(): popup closed, submit_form() never called", async () => {
+      writeAuth();
+      const h = returned({ viewAfter: afterOk, mode1AtPopup: ["drafts"] });
+      const out = await save(h);
+      expect(out.code).toBe("DRAFT_MODE_NOT_SET");
+      expect(h.pop.evaluate).not.toHaveBeenCalledWith("submit_form()");
+    });
+
+    it("STATE_CHANGED when the doc no longer shows [ Revision Complete ] after the save", async () => {
+      writeAuth();
+      const filed = afterOk.replace(RETURNED_HEAD, "\tApproval > Progress\n[ Document Repossess ]");
+      const h = returned({ viewAfter: filed });
+      const out = await save(h);
+      expect(out.code).toBe("STATE_CHANGED");
+      expect(out.message).toMatch(/did not retry/);
+    });
+
+    it("STATE_CHANGED when the doc moved into type=drafts", async () => {
+      writeAuth();
+      const h = returned({ viewAfter: afterOk, listAfter: `<a href="document_view.php?doc_id=${DOC}&approve_type=AppFrm-021&type=drafts">x</a>` });
+      expect((await save(h)).code).toBe("STATE_CHANGED");
+    });
+
+    it("RETURNED_UPDATE_NOT_CONFIRMED when amounts or attachments differ from the target", async () => {
+      writeAuth();
+      const h = returned({ viewAfter: returnedView().replace(fileList(RET_FILES), fileList(ADDED)) });
+      const out = await save(h);
+      expect(out.code).toBe("RETURNED_UPDATE_NOT_CONFIRMED");
+      expect(out.message).toMatch(/76288|76,288/);
+      writeAuth();
+      const h2 = returned({ viewAfter: returnedView(ROW_TEAM_AFTER) });
+      const out2 = await save(h2);
+      expect(out2.code).toBe("RETURNED_UPDATE_NOT_CONFIRMED");
+      expect(out2.message).toMatch(/attachments/);
+    });
+  });
+
+  it("drafts: total lowers the amount and the save expects it on read-back", async () => {
+    writeAuth();
+    const lowered = "IT Software (IT Subscription)\tclaude ai_max\t1\t250,000\t0\t250,000\tN/N\t-01\tANTHROPIC* CLAUDE SUB\t-";
+    const h = harness({ viewAfter: view(lowered) });
+    const out = await call(h, { total: 250000, dry_run: false });
+    expect(out.data?.outcome).toBe("DRAFT_UPDATED");
+    expect(out.data.expected).toEqual({ excl: 250000, vat: 0, total: 250000 });
+    expect(out.data.doc_state).toBe("draft");
+  });
+
+  it("drafts: total equal to an already-fixed doc's total is nothing to fix", async () => {
+    const h = harness({ viewBefore: view(ROW_AFTER) });
+    const out = await call(h, { total: 272133 });
+    expect(out.data.outcome).toBe("NOTHING_TO_FIX");
   });
 });

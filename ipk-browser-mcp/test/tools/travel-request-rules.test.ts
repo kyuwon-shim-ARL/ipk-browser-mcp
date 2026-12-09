@@ -5,6 +5,7 @@ import {
   TRAVEL_DOC_SLOTS,
   slotSelector,
   parseCardNo,
+  transportRuleKey,
 } from "../../src/forms/travel-request.js";
 
 describe("bound_code combinations (what AppFrm-023's selectBound() actually does)", () => {
@@ -36,6 +37,46 @@ describe("bound_code combinations (what AppFrm-023's selectBound() actually does
     expect(v.map((x) => x.code)).toEqual(["MEALS_REQUIRED"]);
     expect(checkTravelRequestParams({ bound_code: "20", province_code: "02", city_code: "192", travel_type_code: "03", meals_served: "2" })).toEqual([]);
     expect(checkTravelRequestParams({ bound_code: "20", province_code: "02", city_code: "192", travel_type_code: "03", meals_served: "yes" })[0].code).toBe("MEALS_MALFORMED");
+  });
+});
+
+describe("daily_pay (budgets with their own per-diem, e.g. KNIH NFS2602-0001 at 25,000)", () => {
+  const base = { bound_code: "20", province_code: "05", city_code: "135", travel_type_code: "03", meals_served: "3" };
+  it("accepts a whole non-negative KRW amount", () => {
+    expect(checkTravelRequestParams({ ...base, daily_pay: 25000 })).toEqual([]);
+    expect(checkTravelRequestParams({ ...base, daily_pay: 0 })).toEqual([]);
+  });
+  it("refuses a negative, fractional or non-numeric amount before the form is touched", () => {
+    for (const bad of [-1, 2500.5, "25,000", "abc"]) {
+      expect(checkTravelRequestParams({ ...base, daily_pay: bad }).map((x) => x.code)).toEqual(["DAILY_PAY_MALFORMED"]);
+    }
+  });
+});
+
+describe("own vehicle (travel_type_code 02): fuel kind and a claimed amount below the form's", () => {
+  const base = { bound_code: "20", province_code: "02", city_code: "192", travel_type_code: "02", meals_served: "N" };
+  it("requires car_type: without it the form leaves the per-km rate and the daily rate empty", () => {
+    expect(checkTravelRequestParams(base).map((x) => x.code)).toEqual(["CAR_TYPE_REQUIRED"]);
+    expect(checkTravelRequestParams({ ...base, car_type: "Gasoline" })).toEqual([]);
+  });
+  it("refuses a fuel kind the form does not offer", () => {
+    expect(checkTravelRequestParams({ ...base, car_type: "gas" }).map((x) => x.code)).toEqual(["CAR_TYPE_MALFORMED"]);
+  });
+  it("refuses car_type on any other transport: the form hides it", () => {
+    expect(
+      checkTravelRequestParams({ ...base, travel_type_code: "03", car_type: "Gasoline" }).map((x) => x.code)
+    ).toEqual(["CAR_TYPE_WITHOUT_OWN_VEHICLE"]);
+  });
+  it("accepts own_car_pay as a whole KRW amount, only with own vehicle", () => {
+    expect(checkTravelRequestParams({ ...base, car_type: "Gasoline", own_car_pay: 7057 })).toEqual([]);
+    for (const bad of [-1, 70.5, "7,057"]) {
+      expect(
+        checkTravelRequestParams({ ...base, car_type: "Gasoline", own_car_pay: bad }).map((x) => x.code)
+      ).toEqual(["OWN_CAR_PAY_MALFORMED"]);
+    }
+    expect(
+      checkTravelRequestParams({ ...base, travel_type_code: "03", own_car_pay: 7057 }).map((x) => x.code)
+    ).toEqual(["OWN_CAR_PAY_WITHOUT_OWN_VEHICLE"]);
   });
 });
 
@@ -74,5 +115,13 @@ describe("corporate card number", () => {
   it("a malformed credit_card_no is refused before the form is touched", () => {
     const v = checkTravelRequestParams({ credit_card_no: "1234" });
     expect(v.map((x) => x.code)).toContain("CARD_NO_MALFORMED");
+  });
+});
+
+describe("transportRuleKey (rulebook key for 'Own Vehicle - <fuel>')", () => {
+  it("joins own vehicle with its fuel kind, leaves other transport as its code", () => {
+    expect(transportRuleKey("02", "Gasoline")).toBe("02|Gasoline");
+    expect(transportRuleKey("02", "")).toBe("02");
+    expect(transportRuleKey("03", "Gasoline")).toBe("03");
   });
 });

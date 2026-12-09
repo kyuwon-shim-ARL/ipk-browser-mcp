@@ -70,6 +70,9 @@ export function parseCardNo(s: string): [string, string, string, string] | null 
   return [digits.slice(0, 4), digits.slice(4, 8), digits.slice(8, 12), digits.slice(12, 16)];
 }
 
+/** car_type options on AppFrm-023 (select onchange Check_car_type), read off the live form 2026-12-09. */
+export const CAR_TYPES = ["Gasoline", "Diesel", "LPG", "Electric"];
+
 export function checkTravelRequestParams(p: Record<string, any>): FormRuleViolation[] {
   const out: FormRuleViolation[] = [];
   const bound = p.bound_code == null ? "" : String(p.bound_code);
@@ -124,6 +127,47 @@ export function checkTravelRequestParams(p: Record<string, any>): FormRuleViolat
     }
   }
 
+  // Own vehicle: the form asks the fuel kind (Check_car_type), which sets the per-km rate
+  // and the daily rate; without it both stay empty. The form's own-car amount is
+  // rate x Seoul distance (e.g. 1852 x 46 km = 8,519); a person may claim less.
+  const ownVehicle = String(p.travel_type_code ?? "") === "02";
+  if (p.car_type != null && p.car_type !== "") {
+    if (!ownVehicle) {
+      out.push({
+        code: "CAR_TYPE_WITHOUT_OWN_VEHICLE",
+        fields: ["car_type", "travel_type_code"],
+        message: "car_type is only asked for own vehicle (travel_type_code '02'); the form hides it otherwise.",
+      });
+    } else if (!CAR_TYPES.includes(String(p.car_type))) {
+      out.push({
+        code: "CAR_TYPE_MALFORMED",
+        fields: ["car_type"],
+        message: `car_type must be one of ${CAR_TYPES.join(", ")}, not '${p.car_type}'.`,
+      });
+    }
+  } else if (ownVehicle) {
+    out.push({
+      code: "CAR_TYPE_REQUIRED",
+      fields: ["car_type"],
+      message: `Own vehicle (travel_type_code '02') needs car_type (${CAR_TYPES.join(", ")}); the form leaves the rates empty without it.`,
+    });
+  }
+  if (p.own_car_pay != null) {
+    if (!ownVehicle) {
+      out.push({
+        code: "OWN_CAR_PAY_WITHOUT_OWN_VEHICLE",
+        fields: ["own_car_pay", "travel_type_code"],
+        message: "own_car_pay is the own-vehicle row; pass it only with travel_type_code '02'.",
+      });
+    } else if (!(typeof p.own_car_pay === "number" && Number.isInteger(p.own_car_pay) && p.own_car_pay >= 0)) {
+      out.push({
+        code: "OWN_CAR_PAY_MALFORMED",
+        fields: ["own_car_pay"],
+        message: `own_car_pay must be a whole KRW amount >= 0 (e.g. 7057), not '${p.own_car_pay}'.`,
+      });
+    }
+  }
+
   out.push(...checkAttachmentSlot(p));
 
   if (p.credit_card_no != null && p.credit_card_no !== "" && !parseCardNo(String(p.credit_card_no))) {
@@ -134,5 +178,24 @@ export function checkTravelRequestParams(p: Record<string, any>): FormRuleViolat
     });
   }
 
+  // The form fills daily_pay with the standard rate; a person may claim less
+  // (e.g. 25,000 against the 30,000 standard on the KNIH project).
+  if (p.daily_pay != null && !(typeof p.daily_pay === "number" && Number.isInteger(p.daily_pay) && p.daily_pay >= 0)) {
+    out.push({
+      code: "DAILY_PAY_MALFORMED",
+      fields: ["daily_pay"],
+      message: `daily_pay must be a whole KRW amount >= 0 (e.g. 25000), not '${p.daily_pay}'.`,
+    });
+  }
+
   return out;
+}
+
+/**
+ * The approved documents show the transport as one label, "Own Vehicle - Gasoline": the
+ * travel_type_code option plus the fuel kind (car_type). The rulebook keys that on
+ * "<code>|<car_type>" (form_values), so own-vehicle trips are checked like the rest.
+ */
+export function transportRuleKey(travelTypeCode: string, carType: string | null | undefined): string {
+  return travelTypeCode === "02" && carType ? `02|${carType}` : travelTypeCode;
 }
